@@ -3798,10 +3798,14 @@ def _document_ai_page():
                     if uploaded.name.lower().endswith((".pdf", ".docx")):
                         _upload_document_to_stage(uploaded)
                     elif st.session_state.get("uploaded_pbix_docx_bytes") and st.session_state.get("uploaded_pbix_docx_name"):
-                        _upload_bytes_to_stage(
-                            st.session_state.uploaded_pbix_docx_bytes,
-                            st.session_state.uploaded_pbix_docx_name,
-                        )
+                        try:
+                            _upload_bytes_to_stage(
+                                st.session_state.uploaded_pbix_docx_bytes,
+                                st.session_state.uploaded_pbix_docx_name,
+                            )
+                        except Exception:
+                            st.session_state.uploaded_document_stage = None
+                            st.session_state.uploaded_document_stage_file = None
                     else:
                         st.session_state.uploaded_document_stage = None
                         st.session_state.uploaded_document_stage_file = None
@@ -5393,10 +5397,14 @@ with st.sidebar:
                     if uploaded_doc.name.lower().endswith((".pdf", ".docx")):
                         _upload_document_to_stage(uploaded_doc)
                     elif st.session_state.get("uploaded_pbix_docx_bytes") and st.session_state.get("uploaded_pbix_docx_name"):
-                        _upload_bytes_to_stage(
-                            st.session_state.uploaded_pbix_docx_bytes,
-                            st.session_state.uploaded_pbix_docx_name,
-                        )
+                        try:
+                            _upload_bytes_to_stage(
+                                st.session_state.uploaded_pbix_docx_bytes,
+                                st.session_state.uploaded_pbix_docx_name,
+                            )
+                        except Exception:
+                            st.session_state.uploaded_document_stage = None
+                            st.session_state.uploaded_document_stage_file = None
                     else:
                         st.session_state.uploaded_document_stage = None
                         st.session_state.uploaded_document_stage_file = None
