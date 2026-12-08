@@ -1197,6 +1197,8 @@ if "uploaded_excel_sheets" not in st.session_state:
     st.session_state.uploaded_excel_sheets = []
 if "uploaded_excel_selected_sheet" not in st.session_state:
     st.session_state.uploaded_excel_selected_sheet = None
+if "uploaded_pbix_tables" not in st.session_state:
+    st.session_state.uploaded_pbix_tables = None
 
 
 def _snowflake_sql_literal(value: str) -> str:
@@ -1943,6 +1945,112 @@ def _extract_pbix_content(pbix_bytes: bytes, filename: str):
         return full_text, summary_msg
 
 
+def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationships_df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Join the primary .pbix fact table with related dimension tables without multiplying rows."""
+    non_empty = {k: v for k, v in tables_dict.items() if v is not None and not v.empty}
+    if not non_empty:
+        return pd.DataFrame()
+
+    # Primary fact table = largest table by row count
+    fact_name = max(non_empty.keys(), key=lambda k: len(non_empty[k]))
+    joined = non_empty[fact_name].copy()
+    joined_tables = {fact_name}
+
+    if relationships_df is None or relationships_df.empty:
+        return joined
+
+    col_map = {c.lower(): c for c in relationships_df.columns}
+    ft_col = col_map.get("fromtablename") or col_map.get("from_table")
+    fc_col = col_map.get("fromcolumnname") or col_map.get("from_column")
+    tt_col = col_map.get("totablename") or col_map.get("to_table")
+    tc_col = col_map.get("tocolumnname") or col_map.get("to_column")
+    act_col = col_map.get("isactive") or col_map.get("is_active")
+
+    if not all([ft_col, fc_col, tt_col, tc_col]):
+        return joined
+
+    rels = relationships_df.copy()
+    if act_col and act_col in rels.columns:
+        active_rels = rels[rels[act_col] == True]
+        if not active_rels.empty:
+            rels = active_rels
+
+    # Iteratively left-join dimension tables reachable from already-joined tables
+    for _ in range(3):
+        progress = False
+        for _, row in rels.iterrows():
+            ft = str(row[ft_col])
+            fc = str(row[fc_col])
+            tt = str(row[tt_col])
+            tc = str(row[tc_col])
+
+            if ft in joined_tables and tt not in joined_tables and tt in non_empty:
+                src_col = fc if fc in joined.columns else None
+                dim_df = non_empty[tt]
+                if src_col and tc in dim_df.columns:
+                    dim_clean = dim_df.drop_duplicates(subset=[tc]).copy()
+                    rename_map = {}
+                    for c in dim_clean.columns:
+                        if c != tc and c in joined.columns:
+                            rename_map[c] = f"{tt}_{c}"
+                    if rename_map:
+                        dim_clean = dim_clean.rename(columns=rename_map)
+                    joined = joined.merge(
+                        dim_clean,
+                        left_on=src_col,
+                        right_on=tc,
+                        how="left",
+                        suffixes=("", f"_{tt}"),
+                    )
+                    joined_tables.add(tt)
+                    progress = True
+        if not progress:
+            break
+
+    return joined
+
+
+def _extract_pbix_tables_with_pbixray(pbix_bytes: bytes):
+    """Extract live DataModel tables from a .pbix file when pbixray is installed."""
+    import tempfile
+    from pbixray import PBIXRay
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pbix") as tmp:
+        tmp.write(pbix_bytes)
+        tmp_path = tmp.name
+
+    try:
+        model = PBIXRay(tmp_path)
+        raw_tables = list(getattr(model, "tables", []) or [])
+        tables_dict: Dict[str, pd.DataFrame] = {}
+        for tname in raw_tables:
+            tstr = str(tname)
+            if tstr.startswith(("DateTableTemplate_", "LocalDateTable_")):
+                continue
+            try:
+                tdf = model.get_table(tstr)
+                if isinstance(tdf, pd.DataFrame) and not tdf.empty:
+                    tables_dict[tstr] = _normalize_uploaded_dataframe(tdf)
+            except Exception:
+                continue
+
+        if not tables_dict:
+            return None, None
+
+        rels = getattr(model, "relationships", None)
+        if not isinstance(rels, pd.DataFrame):
+            rels = None
+        joined_df = _build_pbix_star_dataframe(tables_dict, rels)
+        if joined_df.empty:
+            return None, None
+        return _normalize_uploaded_dataframe(joined_df), tables_dict
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
 def process_uploaded_document(uploaded_file):
     """Read CSV/XLSX/XLS/PDF/DOCX with safer worksheet and document extraction."""
     name = uploaded_file.name
@@ -1954,6 +2062,7 @@ def process_uploaded_document(uploaded_file):
         st.session_state.uploaded_excel_bytes = None
         st.session_state.uploaded_excel_sheets = []
         st.session_state.uploaded_excel_selected_sheet = None
+        st.session_state.uploaded_pbix_tables = None
         uploaded_file.seek(0)
         df = pd.read_csv(uploaded_file)
         df = _normalize_uploaded_dataframe(df)
@@ -1971,6 +2080,7 @@ def process_uploaded_document(uploaded_file):
         st.session_state.uploaded_excel_bytes = workbook_bytes
         st.session_state.uploaded_excel_sheets = list(excel_file.sheet_names)
         st.session_state.uploaded_excel_selected_sheet = sheet_name
+        st.session_state.uploaded_pbix_tables = None
         df = pd.read_excel(excel_file, sheet_name=sheet_name)
         df = _normalize_uploaded_dataframe(df)
         if df.empty:
@@ -2047,8 +2157,30 @@ def process_uploaded_document(uploaded_file):
         st.session_state.uploaded_excel_bytes = None
         st.session_state.uploaded_excel_sheets = []
         st.session_state.uploaded_excel_selected_sheet = None
+        st.session_state.uploaded_pbix_tables = None
         uploaded_file.seek(0)
         pbix_bytes = uploaded_file.getvalue()
+
+        try:
+            joined_df, tables_dict = _extract_pbix_tables_with_pbixray(pbix_bytes)
+            if joined_df is not None and not joined_df.empty and tables_dict:
+                pbix_views = {"All Tables (Joined)": joined_df}
+                pbix_views.update(tables_dict)
+                st.session_state.uploaded_pbix_tables = pbix_views
+                st.session_state.uploaded_excel_sheets = list(pbix_views.keys())
+                st.session_state.uploaded_excel_selected_sheet = "All Tables (Joined)"
+                return (
+                    "table",
+                    joined_df,
+                    "",
+                    f"Power BI (.pbix) DataModel extracted with {len(tables_dict)} table(s); "
+                    f"joined view has {len(joined_df):,} rows and {len(joined_df.columns):,} columns.",
+                )
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
         full_text, summary_msg = _extract_pbix_content(pbix_bytes, name)
         return "text", None, full_text, summary_msg
 
@@ -2571,7 +2703,15 @@ def answer_uploaded_text_question(question: str, document_text: str):
         return _word_question_answer(question, document_text)
 
 def _read_uploaded_excel_sheet(sheet_name: str) -> pd.DataFrame:
-    """Read one selected worksheet from the retained uploaded workbook."""
+    """Read one selected worksheet or .pbix table from the retained upload."""
+    pbix_tables = st.session_state.get("uploaded_pbix_tables")
+    if pbix_tables and sheet_name in pbix_tables:
+        df = pbix_tables[sheet_name]
+        df = _normalize_uploaded_dataframe(df)
+        if df.empty:
+            raise ValueError(f"Power BI table '{sheet_name}' contains no data rows.")
+        return df
+
     workbook_bytes = st.session_state.get("uploaded_excel_bytes")
     if not workbook_bytes:
         raise RuntimeError("The uploaded Excel workbook is no longer available in this session.")
@@ -5092,6 +5232,7 @@ with st.sidebar:
             st.session_state.uploaded_excel_bytes = None
             st.session_state.uploaded_excel_sheets = []
             st.session_state.uploaded_excel_selected_sheet = None
+            st.session_state.uploaded_pbix_tables = None
             st.rerun()
 
 
