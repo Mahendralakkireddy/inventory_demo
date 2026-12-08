@@ -1827,10 +1827,17 @@ def _decode_pbix_bytes(raw_bytes: bytes) -> str:
     """Decode UTF-16-LE or UTF-8 text/JSON payloads stored inside a .pbix archive."""
     if not raw_bytes:
         return ""
-    for encoding in ("utf-16-le", "utf-8-sig", "utf-8", "utf-16"):
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw_bytes.decode("utf-16").lstrip("\ufeff").strip()
+        except UnicodeDecodeError:
+            pass
+    # If there are null bytes in the sample, it is likely UTF-16-LE; otherwise try UTF-8 first
+    sample = raw_bytes[:200]
+    encodings = ("utf-16-le", "utf-8-sig", "utf-8") if b"\x00" in sample else ("utf-8-sig", "utf-8", "utf-16-le")
+    for encoding in encodings:
         try:
             text = raw_bytes.decode(encoding)
-            # Strip BOM if present after utf-16-le decode
             return text.lstrip("\ufeff").strip()
         except UnicodeDecodeError:
             continue
@@ -2124,13 +2131,9 @@ def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationshi
     if not non_empty:
         return pd.DataFrame()
 
-    # Primary fact table = largest table by row count
-    fact_name = max(non_empty.keys(), key=lambda k: len(non_empty[k]))
-    joined = non_empty[fact_name].copy()
-    joined_tables = {fact_name}
-
     if relationships_df is None or relationships_df.empty:
-        return joined
+        fact_name = max(non_empty.keys(), key=lambda k: (len(non_empty[k]), len(non_empty[k].columns)))
+        return non_empty[fact_name].copy()
 
     col_map = {c.lower(): c for c in relationships_df.columns}
     ft_col = col_map.get("fromtablename") or col_map.get("from_table")
@@ -2140,7 +2143,8 @@ def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationshi
     act_col = col_map.get("isactive") or col_map.get("is_active")
 
     if not all([ft_col, fc_col, tt_col, tc_col]):
-        return joined
+        fact_name = max(non_empty.keys(), key=lambda k: (len(non_empty[k]), len(non_empty[k].columns)))
+        return non_empty[fact_name].copy()
 
     rels = relationships_df.copy()
     if act_col and act_col in rels.columns:
@@ -2148,7 +2152,47 @@ def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationshi
         if not active_rels.empty:
             rels = active_rels
 
-    # Iteratively left-join dimension tables reachable from already-joined tables
+    # Pick the primary fact table: highest (row_count, outgoing_rel_count, col_count)
+    outgoing_counts = {}
+    for _, row in rels.iterrows():
+        ft = str(row[ft_col])
+        outgoing_counts[ft] = outgoing_counts.get(ft, 0) + 1
+    fact_name = max(
+        non_empty.keys(),
+        key=lambda k: (len(non_empty[k]), outgoing_counts.get(k, 0), len(non_empty[k].columns)),
+    )
+
+    joined = non_empty[fact_name].copy()
+    joined_tables = {fact_name}
+
+    def _safe_left_join(base_df: pd.DataFrame, dim_table: str, base_key: str, dim_key: str) -> Optional[pd.DataFrame]:
+        dim_df = non_empty.get(dim_table)
+        if dim_df is None or base_key not in base_df.columns or dim_key not in dim_df.columns:
+            return None
+        dim_clean = dim_df.drop_duplicates(subset=[dim_key]).copy()
+        rename_map = {c: f"{dim_table}_{c}" for c in dim_clean.columns if c != dim_key and c in base_df.columns}
+        if rename_map:
+            dim_clean = dim_clean.rename(columns=rename_map)
+
+        # Align mismatched join key dtypes (e.g. Int64 vs string 'COMMON_DT_KEY')
+        left_df = base_df
+        if str(left_df[base_key].dtype) != str(dim_clean[dim_key].dtype):
+            tmp_key = "__pbix_join_key__"
+            left_df = left_df.copy()
+            left_df[tmp_key] = left_df[base_key].astype(str)
+            dim_clean[tmp_key] = dim_clean[dim_key].astype(str)
+            merged = left_df.merge(dim_clean, on=tmp_key, how="left", suffixes=("", f"_{dim_table}"))
+            return merged.drop(columns=[tmp_key], errors="ignore")
+
+        return left_df.merge(
+            dim_clean,
+            left_on=base_key,
+            right_on=dim_key,
+            how="left",
+            suffixes=("", f"_{dim_table}"),
+        )
+
+    # Iteratively left-join related tables (both fact->dim and 1:1 dim->fact)
     for _ in range(3):
         progress = False
         for _, row in rels.iterrows():
@@ -2157,26 +2201,23 @@ def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationshi
             tt = str(row[tt_col])
             tc = str(row[tc_col])
 
-            if ft in joined_tables and tt not in joined_tables and tt in non_empty:
-                src_col = fc if fc in joined.columns else None
-                dim_df = non_empty[tt]
-                if src_col and tc in dim_df.columns:
-                    dim_clean = dim_df.drop_duplicates(subset=[tc]).copy()
-                    rename_map = {}
-                    for c in dim_clean.columns:
-                        if c != tc and c in joined.columns:
-                            rename_map[c] = f"{tt}_{c}"
-                    if rename_map:
-                        dim_clean = dim_clean.rename(columns=rename_map)
-                    joined = joined.merge(
-                        dim_clean,
-                        left_on=src_col,
-                        right_on=tc,
-                        how="left",
-                        suffixes=("", f"_{tt}"),
-                    )
-                    joined_tables.add(tt)
-                    progress = True
+            try:
+                if ft in joined_tables and tt not in joined_tables and tt in non_empty:
+                    merged = _safe_left_join(joined, tt, fc, tc)
+                    if merged is not None:
+                        joined = merged
+                        joined_tables.add(tt)
+                        progress = True
+                elif tt in joined_tables and ft not in joined_tables and ft in non_empty:
+                    # Only reverse-join if ft has <= rows of joined (safe 1:1 / 1:many without explosion)
+                    if len(non_empty[ft]) <= len(joined):
+                        merged = _safe_left_join(joined, ft, tc, fc)
+                        if merged is not None:
+                            joined = merged
+                            joined_tables.add(ft)
+                            progress = True
+            except Exception:
+                continue
         if not progress:
             break
 
