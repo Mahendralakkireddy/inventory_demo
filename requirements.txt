@@ -6,3 +6,4 @@ snowflake-snowpark-python
 snowflake-core
 plotly
 pbixray
+pyarrow<24,>=14.0.1
