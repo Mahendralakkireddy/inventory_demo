@@ -2225,10 +2225,12 @@ def _build_pbix_star_dataframe(tables_dict: Dict[str, pd.DataFrame], relationshi
 
 
 def _extract_pbix_tables_with_pbixray(pbix_bytes: bytes):
-    """Extract live DataModel tables from a .pbix file when pbixray is installed."""
+    """Extract live DataModel tables from a .pbix file when pbixray is installed (memory-bounded)."""
+    import gc
     import tempfile
     from pbixray import PBIXRay
 
+    max_rows_per_table = 200000
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pbix") as tmp:
         tmp.write(pbix_bytes)
         tmp_path = tmp.name
@@ -2244,7 +2246,9 @@ def _extract_pbix_tables_with_pbixray(pbix_bytes: bytes):
             try:
                 tdf = model.get_table(tstr)
                 if isinstance(tdf, pd.DataFrame) and not tdf.empty:
-                    tables_dict[tstr] = _normalize_uploaded_dataframe(tdf)
+                    if len(tdf) > max_rows_per_table:
+                        tdf = tdf.head(max_rows_per_table).copy()
+                    tables_dict[tstr] = tdf
             except Exception:
                 continue
 
@@ -2255,6 +2259,7 @@ def _extract_pbix_tables_with_pbixray(pbix_bytes: bytes):
         if not isinstance(rels, pd.DataFrame):
             rels = None
         joined_df = _build_pbix_star_dataframe(tables_dict, rels)
+        gc.collect()
         if joined_df.empty:
             return None, None
         return _normalize_uploaded_dataframe(joined_df), tables_dict
