@@ -2445,30 +2445,106 @@ def _ai_complete_text_question(question: str, document_text: str) -> str:
 def _pbix_question_answer(question: str, document_text: str) -> str:
     """Deterministic grounded fallback for extracted Power BI (.pbix) metadata."""
     q = re.sub(r"\s+", " ", question or "").strip()
+    # Split concatenated/camelCase terms like "totalsales" -> "total sales"
+    q_norm = re.sub(r"([a-z])([A-Z])", r"\1 \2", q).lower()
+    q_norm = q_norm.replace("totalsales", "total sales")
+
+    pages_m = re.search(r"\(Total pages:\s*(\d+)\)", document_text)
+    page_count = pages_m.group(1) if pages_m else None
+    visual_lines = [ln.strip() for ln in document_text.splitlines() if ln.strip().startswith("- Visual ")]
+    page_headers = [ln.strip() for ln in document_text.splitlines() if re.match(r"^Page \d+:", ln.strip())]
+    tables_m = re.search(r"\[DATA MODEL TABLES[^\]]*\]\n(.+)", document_text)
+    table_list = tables_m.group(1).strip() if tables_m else ""
+
+    # 1. "What can I ask?" / help / overview questions
+    if any(p in q_norm for p in ("what can i ask", "help", "what is in this", "overview", "summarize", "summary")):
+        parts = []
+        if page_count:
+            parts.append(f"This Power BI report has **{page_count} page(s)** and **{len(visual_lines)} visual(s)**.")
+        if table_list:
+            parts.append(f"**Data model tables:** {table_list}")
+        parts.append(
+            "You can ask questions about:\n"
+            "- **Report pages & visuals** (e.g., *How many pages or visuals are there?*, *What is on Page 1?*)\n"
+            "- **Fields & metrics used in visuals** (e.g., *Which visuals use Sales Amount?*)\n"
+            "- **Tables & data sources** (e.g., *What tables or connections are in this report?*)"
+        )
+        if "[DATA MODEL BINARY]" in document_text:
+            parts.append(
+                "_Note: Row-level numeric values inside a compressed VertiPaq `DataModel` binary cannot be queried "
+                "directly without `pbixray` installed or exporting the table to CSV/Excel._"
+            )
+        return "\n\n".join(parts)
+
+    # 2. Direct count questions (total visuals / total pages)
+    if any(w in q_norm for w in ("how many", "total", "count", "number of")):
+        if "visual" in q_norm:
+            return f"There are **{len(visual_lines)} visuals** across **{page_count or len(page_headers)} report pages**."
+        if "page" in q_norm:
+            listing = "\n".join(f"- {p}" for p in page_headers[:25])
+            return f"There are **{page_count or len(page_headers)} report pages**:\n\n{listing}" if listing else f"There are **{page_count}** report pages."
+        if "table" in q_norm and table_list:
+            tables = [t.strip() for t in table_list.split(",") if t.strip()]
+            return f"There are **{len(tables)} data model tables**: {table_list}"
+
+    # 3. Specific page lookup (e.g. "page 2")
+    pm = re.search(r"\bpage\s+(\d+)\b", q_norm)
+    if pm:
+        pnum = pm.group(1)
+        m = re.search(rf"(Page {pnum}:.*?)(?=\nPage \d+:|\n\[|$)", document_text, flags=re.DOTALL)
+        if m:
+            return m.group(1).strip()
+
+    # 4. Tables / connections questions
+    if "table" in q_norm and table_list:
+        return f"**Data model tables:** {table_list}"
+    if any(w in q_norm for w in ("connection", "data source", "datasource", "source")):
+        cm = re.search(r"(\[CONNECTIONS / DATA SOURCES\].*?)(?=\n\[|$)", document_text, flags=re.DOTALL)
+        if cm:
+            return cm.group(1).strip()
+        return "No external connection strings were found in the `Connections` entry of this `.pbix` file."
+
+    # 5. Keyword search across lines/visuals/measures
     stop_words = {
         "what","is","are","the","a","an","of","for","to","in","on","and","or",
         "with","from","this","that","which","who","how","why","does","do","can",
         "could","would","should","please","tell","me","about","give","explain","show",
-        "document","report","pbix","power","file","information",
+        "document","report","pbix","power","file","information","total","value",
     }
-    words = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+", q) if w.lower() not in stop_words and len(w) > 1]
-    sections = [s.strip() for s in re.split(r"\n{2,}", document_text) if s.strip()]
+    words = [w for w in re.findall(r"[a-z0-9_]+", q_norm) if w not in stop_words and len(w) > 1]
     if not words:
-        return sections[0] if sections else "No readable content found in the .pbix file."
+        words = [w for w in re.findall(r"[a-z0-9_]+", q_norm) if len(w) > 2]
 
-    scored = []
-    for idx, sec in enumerate(sections):
-        low = sec.lower()
+    lines = [ln.strip() for ln in document_text.splitlines() if ln.strip() and not ln.strip().startswith("[ARCHIVE FILES]")]
+    matched_lines = []
+    for ln in lines:
+        low = ln.lower()
         hits = sum(1 for w in words if w in low)
         if hits:
-            scored.append((hits, -idx, sec))
-    if not scored:
-        return (
-            "I could not find a directly supported answer in the uploaded .pbix metadata. "
-            "You can inspect the extracted sections under 'Columns & Summary -> Extracted Content'."
-        )
-    scored.sort(reverse=True)
-    return "\n\n".join(item[2] for item in scored[:2])
+            matched_lines.append((hits, ln))
+
+    if matched_lines:
+        matched_lines.sort(key=lambda x: x[0], reverse=True)
+        top = []
+        seen = set()
+        for _, ln in matched_lines:
+            if ln not in seen:
+                top.append(ln)
+                seen.add(ln)
+            if len(top) >= 8:
+                break
+        resp = "\n".join(top)
+        if "[DATA MODEL BINARY]" in document_text and any(w in q_norm for w in ("what is", "how much", "total", "sum", "amount", "sales", "profit", "revenue")):
+            resp += (
+                "\n\n_Note: This `.pbix` stores its row-level data in a compressed VertiPaq `DataModel` binary, "
+                "so exact numeric totals cannot be computed from metadata alone. Export the table to CSV/Excel (or install `pbixray`) to query exact values._"
+            )
+        return resp
+
+    return (
+        "I could not find a matching page, visual, or table in the `.pbix` metadata. "
+        "Try asking *'what can I ask?'*, *'how many pages or visuals?'*, or *'what tables are in this report?'*."
+    )
 
 
 def answer_uploaded_text_question(question: str, document_text: str):
