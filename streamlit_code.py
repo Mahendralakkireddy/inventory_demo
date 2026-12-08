@@ -1449,6 +1449,24 @@ def _normalize_uploaded_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return work_df
 
 
+_SNOWFLAKE_RESERVED_KEYWORDS = {
+    "ACCOUNT", "ALL", "ALTER", "AND", "ANY", "AS", "BETWEEN", "BY", "CASE",
+    "CAST", "CHECK", "COLUMN", "CONNECT", "CONNECTION", "CONSTRAINT", "CREATE",
+    "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+    "CURRENT_USER", "DATABASE", "DATE", "DELETE", "DISTINCT", "DROP", "ELSE",
+    "EXISTS", "FALSE", "FOLLOWING", "FOR", "FROM", "FULL", "GRANT", "GROUP",
+    "GSCLUSTER", "HAVING", "ILIKE", "IN", "INCREMENT", "INNER", "INSERT",
+    "INTERSECT", "INTO", "IS", "ISSUE", "JOIN", "LATERAL", "LEFT", "LIKE",
+    "LOCALTIME", "LOCALTIMESTAMP", "MINUS", "NATURAL", "NOT", "NULL", "OF",
+    "ON", "OR", "ORDER", "ORGANIZATION", "QUALIFY", "REGEXP", "REVOKE",
+    "RIGHT", "RLIKE", "ROW", "ROWS", "SAMPLE", "SCHEMA", "SELECT", "SET",
+    "SOME", "START", "TABLE", "TABLESAMPLE", "THEN", "TO", "TRIGGER", "TRUE",
+    "TRY_CAST", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "VIEW",
+    "WHEN", "WHENEVER", "WHERE", "WITH",
+    "ROW_INDICATOR", "ROW_COUNT", "IS_COMPLETED",
+}
+
+
 def _safe_column_names(df: pd.DataFrame):
     """Create SQL-friendly, unique Snowflake column names."""
     mapping = {}
@@ -1459,13 +1477,15 @@ def _safe_column_names(df: pd.DataFrame):
             r"[^A-Za-z0-9_]+", "_", str(original)
         ).strip("_").upper()
         if not base:
-            base = "COLUMN"
+            base = "COL"
         if base[0].isdigit():
-            base = "_" + base
+            base = "COL_" + base
+        if base in _SNOWFLAKE_RESERVED_KEYWORDS:
+            base = f"{base}_COL"
 
         candidate = base
         n = 2
-        while candidate in used:
+        while candidate in used or candidate in _SNOWFLAKE_RESERVED_KEYWORDS:
             candidate = f"{base}_{n}"
             n += 1
 
