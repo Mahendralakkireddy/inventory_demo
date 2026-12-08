@@ -5,3 +5,4 @@ pandas
 snowflake-snowpark-python
 snowflake-core
 plotly
+pbixray
