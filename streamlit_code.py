@@ -1199,6 +1199,10 @@ if "uploaded_excel_selected_sheet" not in st.session_state:
     st.session_state.uploaded_excel_selected_sheet = None
 if "uploaded_pbix_tables" not in st.session_state:
     st.session_state.uploaded_pbix_tables = None
+if "uploaded_pbix_docx_bytes" not in st.session_state:
+    st.session_state.uploaded_pbix_docx_bytes = None
+if "uploaded_pbix_docx_name" not in st.session_state:
+    st.session_state.uploaded_pbix_docx_name = None
 
 
 def _snowflake_sql_literal(value: str) -> str:
@@ -1290,6 +1294,44 @@ def _upload_document_to_stage(uploaded_file) -> str:
     st.session_state.uploaded_document_stage_file = safe_name
     return safe_name
 
+
+
+
+def _upload_bytes_to_stage(file_bytes: bytes, filename: str) -> str:
+    """Upload in-memory PDF/DOCX bytes (such as a PBIX-generated .docx) to the Snowflake stage."""
+    import tempfile
+
+    extension = filename.rsplit(".", 1)[-1].lower()
+    if extension not in {"pdf", "docx"}:
+        raise ValueError("Only PDF and Word (.docx) files can be uploaded to the document stage.")
+
+    _ensure_document_stage()
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", filename)
+    if not safe_name.lower().endswith((".pdf", ".docx")):
+        safe_name = f"document.{extension}"
+
+    tmp_dir = tempfile.mkdtemp()
+    local_path = os.path.join(tmp_dir, safe_name)
+    with open(local_path, "wb") as f:
+        f.write(file_bytes)
+
+    try:
+        session.file.put(
+            local_path,
+            _document_stage_file_reference(),
+            auto_compress=False,
+            overwrite=True,
+        )
+    finally:
+        try:
+            os.remove(local_path)
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+    st.session_state.uploaded_document_stage = _document_stage_file_reference()
+    st.session_state.uploaded_document_stage_file = safe_name
+    return safe_name
 
 def ai_complete_document_question(question: str) -> str:
     """Answer a question directly from the uploaded PDF/DOCX using AI_COMPLETE.
@@ -1795,6 +1837,93 @@ def _decode_pbix_bytes(raw_bytes: bytes) -> str:
     return raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
 
 
+def _build_pbix_docx_bytes(
+    pbix_text: str,
+    filename: str,
+    tables_dict: Optional[Dict[str, pd.DataFrame]] = None,
+) -> bytes:
+    """Generate a valid Word (.docx) summary with one section/page per Power BI dashboard page."""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    paragraphs_xml = []
+
+    def _add_para(text: str, bold: bool = False, size_half_pt: int = 22, page_break_before: bool = False):
+        ppr = "<w:pPr><w:pageBreakBefore/></w:pPr>" if page_break_before else ""
+        rpr_parts = [f'<w:sz w:val="{size_half_pt}"/>']
+        if bold:
+            rpr_parts.append("<w:b/>")
+        rpr = "<w:rPr>" + "".join(rpr_parts) + "</w:rPr>"
+        safe = escape(str(text or ""))
+        paragraphs_xml.append(f'<w:p>{ppr}<w:r>{rpr}<w:t xml:space="preserve">{safe}</w:t></w:r></w:p>')
+
+    _add_para(f"Power BI Report Summary: {filename}", bold=True, size_half_pt=32)
+
+    clean_text = re.sub(r"\[ARCHIVE FILES\].*", "", pbix_text or "", flags=re.DOTALL).strip()
+    seen_first_page = False
+    for raw_line in clean_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^Page \d+:", line):
+            _add_para(line, bold=True, size_half_pt=26, page_break_before=seen_first_page)
+            seen_first_page = True
+        elif line.startswith("[") and line.endswith("]"):
+            _add_para(line.strip("[]"), bold=True, size_half_pt=26)
+        else:
+            _add_para(line, bold=False, size_half_pt=21)
+
+    if tables_dict:
+        _add_para("DATA MODEL SUMMARY (COMPUTED FROM PBIX)", bold=True, size_half_pt=26, page_break_before=True)
+        for tname, tdf in tables_dict.items():
+            if tdf is None:
+                continue
+            _add_para(f"Table: {tname} ({len(tdf):,} rows, {len(tdf.columns)} columns)", bold=True, size_half_pt=22)
+            _add_para("Columns: " + ", ".join(str(c) for c in tdf.columns[:40]), bold=False, size_half_pt=20)
+            num_cols = [
+                c for c in tdf.columns
+                if pd.api.types.is_numeric_dtype(tdf[c]) and not pd.api.types.is_bool_dtype(tdf[c])
+            ]
+            for nc in num_cols[:15]:
+                try:
+                    total_val = float(tdf[nc].dropna().sum())
+                    _add_para(f"  - Sum of {nc}: {total_val:,.2f}", bold=False, size_half_pt=20)
+                except Exception:
+                    pass
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body>'
+        + "".join(paragraphs_xml)
+        + '<w:sectPr/></w:body></w:document>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        '</Relationships>'
+    )
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels_xml)
+        zf.writestr("word/document.xml", doc_xml)
+    return out.getvalue()
+
+
 def _extract_pbix_content(pbix_bytes: bytes, filename: str):
     """Extract report layout, visuals, connections, and model metadata from a .pbix file."""
     import json
@@ -1833,10 +1962,54 @@ def _extract_pbix_content(pbix_bytes: bytes, filename: str):
                 except Exception:
                     sections_out.append(f"[CONNECTIONS / DATA SOURCES]\n{conn_raw[:2000]}")
 
-        # Report/Layout (pages, visuals, titles, fields)
+        # Report/Layout (legacy) OR Report/definition/pages/... (PBIR)
         page_count = 0
         visual_count = 0
-        if "Report/Layout" in names:
+        pbir_pages = [n for n in names if re.fullmatch(r"Report/definition/pages/[^/]+/page\.json", n)]
+        if pbir_pages:
+            page_count = len(pbir_pages)
+            layout_lines = [f"[REPORT PAGES & VISUALS] (Total pages: {page_count})"]
+            for idx, ppath in enumerate(sorted(pbir_pages), start=1):
+                page_dir = ppath.rsplit("/", 1)[0]
+                page_name = page_dir.rsplit("/", 1)[-1]
+                try:
+                    pjson = json.loads(_decode_pbix_bytes(zf.read(ppath)) or "{}")
+                    page_name = pjson.get("displayName") or pjson.get("name") or page_name
+                except Exception:
+                    pass
+                v_paths = sorted(
+                    n for n in names
+                    if n.startswith(page_dir + "/visuals/") and n.endswith("/visual.json")
+                )
+                visual_count += len(v_paths)
+                layout_lines.append(f"\nPage {idx}: {page_name} ({len(v_paths)} visuals)")
+                for v_idx, vpath in enumerate(v_paths, start=1):
+                    v_type = "visual"
+                    v_title = ""
+                    fields = []
+                    try:
+                        vjson = json.loads(_decode_pbix_bytes(zf.read(vpath)) or "{}")
+                        vis = vjson.get("visual", {}) or {}
+                        v_type = vis.get("visualType") or v_type
+                        title_objs = ((vis.get("visualContainerObjects", {}) or {}).get("title", []) or [])
+                        for t_obj in title_objs:
+                            lit = ((((t_obj.get("properties", {}) or {}).get("text", {}) or {}).get("expr", {}) or {}).get("Literal", {}) or {}).get("Value")
+                            if lit:
+                                v_title = str(lit).strip("'")
+                                break
+                        qstate = ((vis.get("query", {}) or {}).get("queryState", {}) or {})
+                        for bucket in qstate.values():
+                            for proj in (bucket.get("projections", []) or []):
+                                qref = proj.get("queryRef") or (proj.get("field", {}) or {}).get("Name")
+                                if qref and qref not in fields:
+                                    fields.append(str(qref))
+                    except Exception:
+                        pass
+                    title_part = f" '{v_title}'" if v_title else ""
+                    fields_part = f" | Fields: {', '.join(fields)}" if fields else ""
+                    layout_lines.append(f"  - Visual {v_idx}: {v_type}{title_part}{fields_part}")
+            sections_out.append("\n".join(layout_lines))
+        elif "Report/Layout" in names:
             layout_raw = _decode_pbix_bytes(zf.read("Report/Layout"))
             if layout_raw:
                 try:
@@ -2158,8 +2331,14 @@ def process_uploaded_document(uploaded_file):
         st.session_state.uploaded_excel_sheets = []
         st.session_state.uploaded_excel_selected_sheet = None
         st.session_state.uploaded_pbix_tables = None
+        st.session_state.uploaded_pbix_docx_bytes = None
+        st.session_state.uploaded_pbix_docx_name = None
         uploaded_file.seek(0)
         pbix_bytes = uploaded_file.getvalue()
+        stem = name.rsplit(".", 1)[0]
+        docx_name = f"{stem}_summary.docx"
+
+        full_text, summary_msg = _extract_pbix_content(pbix_bytes, name)
 
         try:
             joined_df, tables_dict = _extract_pbix_tables_with_pbixray(pbix_bytes)
@@ -2169,20 +2348,26 @@ def process_uploaded_document(uploaded_file):
                 st.session_state.uploaded_pbix_tables = pbix_views
                 st.session_state.uploaded_excel_sheets = list(pbix_views.keys())
                 st.session_state.uploaded_excel_selected_sheet = "All Tables (Joined)"
+                st.session_state.uploaded_pbix_docx_bytes = _build_pbix_docx_bytes(full_text, name, tables_dict)
+                st.session_state.uploaded_pbix_docx_name = docx_name
                 return (
                     "table",
                     joined_df,
                     "",
                     f"Power BI (.pbix) DataModel extracted with {len(tables_dict)} table(s); "
-                    f"joined view has {len(joined_df):,} rows and {len(joined_df.columns):,} columns.",
+                    f"joined view has {len(joined_df):,} rows and {len(joined_df.columns):,} columns. "
+                    f"A page-by-page Word summary (`{docx_name}`) was also generated.",
                 )
         except ImportError:
-            pass
-        except Exception:
-            pass
+            pbixray_note = " (Generated a page-by-page Word summary for Document AI; install `pbixray` to also query row-level data & charts.)"
+        except Exception as pbix_err:
+            pbixray_note = f" (Generated a page-by-page Word summary for Document AI; DataModel table extraction unavailable: {pbix_err})"
+        else:
+            pbixray_note = ""
 
-        full_text, summary_msg = _extract_pbix_content(pbix_bytes, name)
-        return "text", None, full_text, summary_msg
+        st.session_state.uploaded_pbix_docx_bytes = _build_pbix_docx_bytes(full_text, name)
+        st.session_state.uploaded_pbix_docx_name = docx_name
+        return "text", None, full_text, summary_msg + pbixray_note
 
     raise ValueError("Unsupported document type.")
 
@@ -2647,7 +2832,8 @@ def _pbix_question_answer(question: str, document_text: str) -> str:
     if not words:
         words = [w for w in re.findall(r"[a-z0-9_]+", q_norm) if len(w) > 2]
 
-    lines = [ln.strip() for ln in document_text.splitlines() if ln.strip() and not ln.strip().startswith("[ARCHIVE FILES]")]
+    clean_doc = re.sub(r"\[ARCHIVE FILES\].*", "", document_text, flags=re.DOTALL)
+    lines = [ln.strip() for ln in clean_doc.splitlines() if ln.strip()]
     matched_lines = []
     for ln in lines:
         low = ln.lower()
@@ -2768,6 +2954,14 @@ def _column_summary_for_uploaded_df(df: pd.DataFrame) -> pd.DataFrame:
 
 def _render_uploaded_document_dropdowns(doc_type: str, key_suffix: str = "default"):
     """Render the two additive dropdowns directly below the document preview."""
+    if st.session_state.get("uploaded_pbix_docx_bytes") and st.session_state.get("uploaded_pbix_docx_name"):
+        st.download_button(
+            "⬇️ Download Page-by-Page Word Summary (.docx)",
+            data=st.session_state.uploaded_pbix_docx_bytes,
+            file_name=st.session_state.uploaded_pbix_docx_name,
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            key=f"download_pbix_docx_{key_suffix}",
+        )
     # ---------------------------------------------------------------
     # 1. Sheet Selection
     # ---------------------------------------------------------------
@@ -3603,6 +3797,11 @@ def _document_ai_page():
                 elif doc_type=="text":
                     if uploaded.name.lower().endswith((".pdf", ".docx")):
                         _upload_document_to_stage(uploaded)
+                    elif st.session_state.get("uploaded_pbix_docx_bytes") and st.session_state.get("uploaded_pbix_docx_name"):
+                        _upload_bytes_to_stage(
+                            st.session_state.uploaded_pbix_docx_bytes,
+                            st.session_state.uploaded_pbix_docx_name,
+                        )
                     else:
                         st.session_state.uploaded_document_stage = None
                         st.session_state.uploaded_document_stage_file = None
@@ -5193,6 +5392,11 @@ with st.sidebar:
                 elif doc_type == "text":
                     if uploaded_doc.name.lower().endswith((".pdf", ".docx")):
                         _upload_document_to_stage(uploaded_doc)
+                    elif st.session_state.get("uploaded_pbix_docx_bytes") and st.session_state.get("uploaded_pbix_docx_name"):
+                        _upload_bytes_to_stage(
+                            st.session_state.uploaded_pbix_docx_bytes,
+                            st.session_state.uploaded_pbix_docx_name,
+                        )
                     else:
                         st.session_state.uploaded_document_stage = None
                         st.session_state.uploaded_document_stage_file = None
@@ -5233,6 +5437,8 @@ with st.sidebar:
             st.session_state.uploaded_excel_sheets = []
             st.session_state.uploaded_excel_selected_sheet = None
             st.session_state.uploaded_pbix_tables = None
+            st.session_state.uploaded_pbix_docx_bytes = None
+            st.session_state.uploaded_pbix_docx_name = None
             st.rerun()
 
 
