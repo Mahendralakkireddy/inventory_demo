@@ -14,9 +14,9 @@ import yaml
 # ===================================================================
 # Configuration
 # ===================================================================
-HOST = "WDSDGTL-XCC29288.snowflakecomputing.com"
-ACCOUNT = "WDSDGTL-XCC29288"
-DATABASE = "INVENTORY_DW_DEMO"
+HOST = "PANNVCG-HOB35010.snowflakecomputing.com"
+ACCOUNT = "PANNVCG-HOB35010"
+DATABASE = "INVENTORY_DEV"
 SCHEMA = "GOLD"
 WAREHOUSE = "COMPUTE_WH"
 ROLE = "ACCOUNTADMIN"
@@ -33,13 +33,13 @@ HIDE_DATE_OUTPUT_INSTRUCTION = (
 
 # FULL semantic-model YAML files on Snowflake stages.
 INVENTORY_YAML_STAGE_PATH = (
-    '@"INVENTORY_DW_DEMO"."INVENTORY_SCHEMA"."YAML"/INV_ANALYST_DEMO_90_VERIFIED_FIXED_1.yaml'
+    '@"INVENTORY_DEV"."GOLD"."SEMANTIC_MODEL"/INV_ANALYST_DEMO_90_VERIFIED_FIXED_1.yaml'
 )
 SALES_YAML_STAGE_PATH = (
-    '@"CORTEX_DEMO"."CORTEX_SCHEMA"."YAML"/sales_intelligence_model_80_queries_fixed_FINAL.yaml'
+    '@"SALES_DEV"."MART"."SALES_SEMANTIC_MODEL"/sales_intelligence_model_80_queries_fixed_FINAL (1).yaml'
 )
 SUPPLY_CHAIN_YAML_STAGE_PATH = (
-    '@"SUPPLY_CHAIN_DW_DEMO"."GOLD"."YAML"/SUPPLY_CHAIN.yml'
+    '@"SUPPLY_CHAIN_DEV"."GOLD"."SUPPLYCHAIN_SEMANTIC_MODEL"/SUPPLY_CHAIN.yml'
 )
 
 ANALYST_ENDPOINT = f"https://{HOST}/api/v2/cortex/analyst/message"
@@ -1778,6 +1778,171 @@ def _choose_best_excel_sheet(excel_file) -> str:
     return candidates[0][1]
 
 
+
+def _decode_pbix_bytes(raw_bytes: bytes) -> str:
+    """Decode UTF-16-LE or UTF-8 text/JSON payloads stored inside a .pbix archive."""
+    if not raw_bytes:
+        return ""
+    for encoding in ("utf-16-le", "utf-8-sig", "utf-8", "utf-16"):
+        try:
+            text = raw_bytes.decode(encoding)
+            # Strip BOM if present after utf-16-le decode
+            return text.lstrip("\ufeff").strip()
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+
+
+def _extract_pbix_content(pbix_bytes: bytes, filename: str):
+    """Extract report layout, visuals, connections, and model metadata from a .pbix file."""
+    import json
+    import zipfile
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(pbix_bytes))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("The uploaded file is not a valid Power BI (.pbix) archive.") from exc
+
+    with zf:
+        names = zf.namelist()
+        sections_out = [f"[PBIX OVERVIEW]\nFile: {filename}\nArchive entries: {len(names)}"]
+
+        # Version
+        if "Version" in names:
+            ver = _decode_pbix_bytes(zf.read("Version"))
+            if ver:
+                sections_out.append(f"Power BI Version: {ver}")
+
+        # Connections / Data Sources
+        if "Connections" in names:
+            conn_raw = _decode_pbix_bytes(zf.read("Connections"))
+            if conn_raw:
+                try:
+                    conn_json = json.loads(conn_raw)
+                    conn_lines = ["[CONNECTIONS / DATA SOURCES]"]
+                    for c in conn_json.get("Connections", []) or []:
+                        ctype = c.get("ConnectionType") or c.get("Protocol") or "Connection"
+                        cstring = c.get("ConnectionString") or ""
+                        conn_lines.append(f"- {ctype}: {cstring}".strip())
+                    for ra in conn_json.get("RemoteArtifacts", []) or []:
+                        conn_lines.append(f"- RemoteArtifact: {json.dumps(ra, ensure_ascii=False)}")
+                    if len(conn_lines) > 1:
+                        sections_out.append("\n".join(conn_lines))
+                except Exception:
+                    sections_out.append(f"[CONNECTIONS / DATA SOURCES]\n{conn_raw[:2000]}")
+
+        # Report/Layout (pages, visuals, titles, fields)
+        page_count = 0
+        visual_count = 0
+        if "Report/Layout" in names:
+            layout_raw = _decode_pbix_bytes(zf.read("Report/Layout"))
+            if layout_raw:
+                try:
+                    layout = json.loads(layout_raw)
+                    report_pages = layout.get("sections", []) or []
+                    page_count = len(report_pages)
+                    layout_lines = [f"[REPORT PAGES & VISUALS] (Total pages: {page_count})"]
+                    for idx, sec in enumerate(report_pages, start=1):
+                        page_name = sec.get("displayName") or sec.get("name") or f"Page {idx}"
+                        visuals = sec.get("visualContainers", []) or []
+                        visual_count += len(visuals)
+                        layout_lines.append(f"\nPage {idx}: {page_name} ({len(visuals)} visuals)")
+                        for v_idx, vc in enumerate(visuals, start=1):
+                            v_type = "visual"
+                            v_title = ""
+                            fields = []
+                            try:
+                                cfg = json.loads(vc.get("config", "{}") or "{}")
+                                sv = cfg.get("singleVisual", {}) or {}
+                                v_type = sv.get("visualType") or v_type
+                                title_objs = (sv.get("vcObjects", {}) or {}).get("title", []) or []
+                                for t_obj in title_objs:
+                                    expr = (((t_obj.get("properties", {}) or {}).get("text", {}) or {}).get("expr", {}) or {})
+                                    lit = (expr.get("Literal", {}) or {}).get("Value")
+                                    if lit:
+                                        v_title = str(lit).strip("'")
+                                        break
+                                projections = sv.get("projections", {}) or {}
+                                for role_items in projections.values():
+                                    if isinstance(role_items, list):
+                                        for item in role_items:
+                                            qref = item.get("queryRef")
+                                            if qref and qref not in fields:
+                                                fields.append(qref)
+                            except Exception:
+                                pass
+                            title_part = f" '{v_title}'" if v_title else ""
+                            fields_part = f" | Fields: {', '.join(fields)}" if fields else ""
+                            layout_lines.append(f"  - Visual {v_idx}: {v_type}{title_part}{fields_part}")
+                    sections_out.append("\n".join(layout_lines))
+                except Exception:
+                    sections_out.append(f"[REPORT LAYOUT]\n{layout_raw[:4000]}")
+
+        # DataModelSchema (tables, columns, DAX measures, relationships)
+        if "DataModelSchema" in names:
+            schema_raw = _decode_pbix_bytes(zf.read("DataModelSchema"))
+            if schema_raw:
+                try:
+                    schema = json.loads(schema_raw)
+                    model = schema.get("model", {}) or {}
+                    tables = model.get("tables", []) or []
+                    if tables:
+                        model_lines = [f"[DATA MODEL TABLES & MEASURES] (Total tables: {len(tables)})"]
+                        for tbl in tables:
+                            tname = tbl.get("name", "Unknown")
+                            cols = [f"{c.get('name')} ({c.get('dataType', 'unknown')})" for c in (tbl.get("columns", []) or []) if not str(c.get("name", "")).startswith("RowNumber-")]
+                            measures = tbl.get("measures", []) or []
+                            model_lines.append(f"\nTable: {tname}")
+                            if cols:
+                                model_lines.append(f"  Columns ({len(cols)}): {', '.join(cols[:40])}")
+                            if measures:
+                                model_lines.append(f"  Measures ({len(measures)}):")
+                                for m in measures[:30]:
+                                    mname = m.get("name", "")
+                                    mexpr = re.sub(r"\s+", " ", str(m.get("expression", "") or "")).strip()
+                                    model_lines.append(f"    - {mname}: {mexpr}")
+                        sections_out.append("\n".join(model_lines))
+                    rels = model.get("relationships", []) or []
+                    if rels:
+                        rel_lines = [f"[RELATIONSHIPS] (Total: {len(rels)})"]
+                        for r in rels[:50]:
+                            rel_lines.append(
+                                f"- {r.get('fromTable')}.{r.get('fromColumn')} -> {r.get('toTable')}.{r.get('toColumn')}"
+                            )
+                        sections_out.append("\n".join(rel_lines))
+                except Exception:
+                    sections_out.append(f"[DATA MODEL SCHEMA]\n{schema_raw[:4000]}")
+        elif "DiagramLayout" in names:
+            diag_raw = _decode_pbix_bytes(zf.read("DiagramLayout"))
+            if diag_raw:
+                try:
+                    diag = json.loads(diag_raw)
+                    nodes = []
+                    for d in diag.get("diagrams", []) or []:
+                        for n in d.get("nodes", []) or []:
+                            nname = n.get("nodeIndex")
+                            if nname and nname not in nodes:
+                                nodes.append(nname)
+                    if nodes:
+                        sections_out.append("[DATA MODEL TABLES (from DiagramLayout)]\n" + ", ".join(nodes))
+                except Exception:
+                    pass
+
+        if "DataModel" in names and "DataModelSchema" not in names:
+            sections_out.append(
+                "[DATA MODEL BINARY]\nThis .pbix contains a compressed VertiPaq DataModel binary. "
+                "Report pages, visuals, fields, and connection metadata above were extracted directly."
+            )
+
+        sections_out.append("[ARCHIVE FILES]\n" + ", ".join(names))
+        full_text = "\n\n".join(sections_out).strip()
+        summary_msg = (
+            f"Power BI (.pbix) analyzed successfully "
+            f"({page_count} report page(s), {visual_count} visual(s))."
+        )
+        return full_text, summary_msg
+
+
 def process_uploaded_document(uploaded_file):
     """Read CSV/XLSX/XLS/PDF/DOCX with safer worksheet and document extraction."""
     name = uploaded_file.name
@@ -1878,6 +2043,15 @@ def process_uploaded_document(uploaded_file):
         full_text = "\n".join(paragraphs + table_parts).strip()
         return "text", None, full_text, "DOCX document extracted with paragraph and table structure preserved."
 
+    if extension == "pbix":
+        st.session_state.uploaded_excel_bytes = None
+        st.session_state.uploaded_excel_sheets = []
+        st.session_state.uploaded_excel_selected_sheet = None
+        uploaded_file.seek(0)
+        pbix_bytes = uploaded_file.getvalue()
+        full_text, summary_msg = _extract_pbix_content(pbix_bytes, name)
+        return "text", None, full_text, summary_msg
+
     raise ValueError("Unsupported document type.")
 
 def prepare_uploaded_table(df: pd.DataFrame) -> str:
@@ -1968,8 +2142,8 @@ def answer_uploaded_table_question(question: str, df: pd.DataFrame):
                 str(w.get("message", w)) if isinstance(w, dict) else str(w)
                 for w in result["warnings"]
             )
-            if warning_text:
-                st.warning(warning_text)
+            # if warning_text:
+            #     st.warning(warning_text)
 
         if not result.get("sql"):
             last_error = result.get("text") or "Cortex Analyst did not generate SQL."
@@ -2237,26 +2411,88 @@ def _word_question_answer(question: str, document_text: str) -> str:
             return " ".join(relevant[:2])
     return chunk
 
+def _ai_complete_text_question(question: str, document_text: str) -> str:
+    """Answer a question from extracted text (e.g. .pbix) using Snowflake AI_COMPLETE."""
+    if session is None:
+        raise RuntimeError("Snowflake session is not available.")
+    model_literal = _snowflake_sql_literal(DOCUMENT_AI_MODEL)
+    prompt_literal = _snowflake_sql_literal(
+        "You are a document-grounded analyst. Answer the user question using ONLY the extracted document content below. "
+        "Do not invent missing values or use external knowledge. Be concise, accurate, and complete. "
+        + HIDE_DATE_OUTPUT_INSTRUCTION
+        + "\n\nUser question: " + question
+        + "\n\nDocument content:\n" + document_text[:100000]
+    )
+    sql = f"""
+        SELECT AI_COMPLETE(
+            MODEL => {model_literal},
+            PROMPT => {prompt_literal}
+        ) AS RESPONSE
+    """
+    rows = session.sql(sql).collect()
+    if not rows:
+        raise RuntimeError("AI_COMPLETE did not return a response.")
+    row = rows[0]
+    try:
+        response = row["RESPONSE"]
+    except Exception:
+        response = row[0]
+    if response is None:
+        raise RuntimeError("AI_COMPLETE returned no answer.")
+    return str(response)
+
+
+def _pbix_question_answer(question: str, document_text: str) -> str:
+    """Deterministic grounded fallback for extracted Power BI (.pbix) metadata."""
+    q = re.sub(r"\s+", " ", question or "").strip()
+    stop_words = {
+        "what","is","are","the","a","an","of","for","to","in","on","and","or",
+        "with","from","this","that","which","who","how","why","does","do","can",
+        "could","would","should","please","tell","me","about","give","explain","show",
+        "document","report","pbix","power","file","information",
+    }
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+", q) if w.lower() not in stop_words and len(w) > 1]
+    sections = [s.strip() for s in re.split(r"\n{2,}", document_text) if s.strip()]
+    if not words:
+        return sections[0] if sections else "No readable content found in the .pbix file."
+
+    scored = []
+    for idx, sec in enumerate(sections):
+        low = sec.lower()
+        hits = sum(1 for w in words if w in low)
+        if hits:
+            scored.append((hits, -idx, sec))
+    if not scored:
+        return (
+            "I could not find a directly supported answer in the uploaded .pbix metadata. "
+            "You can inspect the extracted sections under 'Columns & Summary -> Extracted Content'."
+        )
+    scored.sort(reverse=True)
+    return "\n\n".join(item[2] for item in scored[:2])
+
+
 def answer_uploaded_text_question(question: str, document_text: str):
-    """Answer PDF/DOCX questions using the strongest available grounded path.
+    """Answer PDF/DOCX/PBIX questions using the strongest available grounded path.
 
     If Snowflake document AI is unavailable (for example on a trial account),
-    both PDF and DOCX now use the same deterministic local extraction fallback.
-    This prevents a model-access error from being shown to the user and, more
-    importantly, prevents unrelated document content from being returned.
+    uses a deterministic local extraction fallback so no model-access error is
+    surfaced to the user.
     """
     if not document_text.strip():
         raise ValueError("No readable text was extracted from the uploaded document.")
 
+    if st.session_state.get("uploaded_document_stage") and st.session_state.get("uploaded_document_stage_file"):
+        try:
+            return ai_complete_document_question(question)
+        except Exception:
+            return _word_question_answer(question, document_text)
+
     try:
-        # Preferred path when the Snowflake document-AI entitlement is available.
-        return ai_complete_document_question(question)
+        return _ai_complete_text_question(question, document_text)
     except Exception:
-        # IMPORTANT: Do not surface the Snowflake trial/model-access error to the
-        # end user. The uploaded PDF/DOCX text is already extracted locally, so
-        # answer from that grounded text instead.
-        fallback = _word_question_answer(question, document_text)
-        return fallback
+        if "[PBIX OVERVIEW]" in document_text:
+            return _pbix_question_answer(question, document_text)
+        return _word_question_answer(question, document_text)
 
 def _read_uploaded_excel_sheet(sheet_name: str) -> pd.DataFrame:
     """Read one selected worksheet from the retained uploaded workbook."""
@@ -3118,7 +3354,7 @@ def _document_ai_page():
     <div class="doc-hero"><div><div class="doc-title">Document AI</div><div class="doc-sub">Upload a business document and move directly into a document-focused conversation. Use the assistant to explore spreadsheets and Word documents, extract relevant content, and ask natural-language questions.</div><div class="doc-list">✓ Excel / CSV analysis<br>✓ Word document content search<br>✓ Data questions and summaries<br>✓ Results displayed inside the familiar chat workspace</div></div><div class="doc-animation"><div class="doc-sheet"><div class="doc-line"></div><div class="doc-line"></div><div class="doc-line short"></div><div class="doc-line"></div><div class="doc-scan"></div></div></div></div>
     """,unsafe_allow_html=True)
     st.markdown("### Analyze your document")
-    uploaded=st.file_uploader("Upload CSV, Excel or Word",type=["csv","xlsx","xls","docx"],key="document_ai_uploader")
+    uploaded=st.file_uploader("Upload CSV, Excel, Word or Power BI (.pbix)",type=["csv","xlsx","xls","docx","pbix"],key="document_ai_uploader")
     c1,c2=st.columns([2,1])
     with c1:
         analyze=st.button("📄 Analyze Your Document",use_container_width=True,type="primary",disabled=uploaded is None)
@@ -3149,7 +3385,11 @@ def _document_ai_page():
                 if doc_type=="table":
                     prepare_uploaded_table(doc_df)
                 elif doc_type=="text":
-                    _upload_document_to_stage(uploaded)
+                    if uploaded.name.lower().endswith((".pdf", ".docx")):
+                        _upload_document_to_stage(uploaded)
+                    else:
+                        st.session_state.uploaded_document_stage = None
+                        st.session_state.uploaded_document_stage_file = None
 
             # Preserve the upload as a chat event when Document AI is opened
             # from the top navigation. The chatbot renders this pending event
@@ -4705,8 +4945,8 @@ with st.sidebar:
     st.markdown('<div class="dly-sidebar-section">📄 Analyze an Uploaded Document</div>', unsafe_allow_html=True)
 
     uploaded_doc = st.file_uploader(
-        "Upload CSV, Excel, PDF or Word",
-        type=["csv", "xlsx", "xls", "pdf", "docx"],
+        "Upload CSV, Excel, PDF, Word or Power BI (.pbix)",
+        type=["csv", "xlsx", "xls", "pdf", "docx", "pbix"],
         key="document_uploader",
         help="Upload a document, click Analyze, then choose Uploaded Document in the chat.",
     )
@@ -4735,7 +4975,11 @@ with st.sidebar:
                 if doc_type == "table":
                     prepare_uploaded_table(doc_df)
                 elif doc_type == "text":
-                    _upload_document_to_stage(uploaded_doc)
+                    if uploaded_doc.name.lower().endswith((".pdf", ".docx")):
+                        _upload_document_to_stage(uploaded_doc)
+                    else:
+                        st.session_state.uploaded_document_stage = None
+                        st.session_state.uploaded_document_stage_file = None
 
             st.session_state.pending_document_chat_event = {
                 "role": "assistant",
@@ -5018,15 +5262,15 @@ for idx, msg in enumerate(messages):
             with st.expander("Generated SQL", expanded=False):
                 st.code(msg["sql"], language="sql")
 
-        if msg.get("semantic_model"):
-            st.caption(
-                f"Semantic model selected: `{msg['semantic_model']}`"
-            )
+        # if msg.get("semantic_model"):
+        #     st.caption(
+        #         f"Semantic model selected: `{msg['semantic_model']}`"
+        #     )
 
-        if msg.get("verified_query"):
-            name = msg["verified_query"].get("name")
-            if name:
-                st.caption(f"Verified Query Used: `{name}`")
+        # if msg.get("verified_query"):
+        #     name = msg["verified_query"].get("name")
+        #     if name:
+        #         st.caption(f"Verified Query Used: `{name}`")
 
         if msg.get("data") is not None:
             tab_data, tab_chart = st.tabs(["Data 📄", "Chart 📈"])
@@ -5192,13 +5436,13 @@ if user_prompt:
             semantic_model = result["semantic_model_selection"]
             verified_query = result["verified_query_used"]
 
-            for warning in result["warnings"]:
-                warning_text = (
-                    warning.get("message", str(warning))
-                    if isinstance(warning, dict)
-                    else str(warning)
-                )
-                st.warning(warning_text)
+            # for warning in result["warnings"]:
+            #     warning_text = (
+            #         warning.get("message", str(warning))
+            #         if isinstance(warning, dict)
+            #         else str(warning)
+            #     )
+            #     st.warning(warning_text)
 
             if not sql_query:
                 if not explanation:
@@ -5217,15 +5461,15 @@ if user_prompt:
 
                 st.markdown(explanation)
 
-                if semantic_model:
-                    st.caption(
-                        f"Semantic model selected: `{semantic_model}`"
-                    )
+                # if semantic_model:
+                #     st.caption(
+                #         f"Semantic model selected: `{semantic_model}`"
+                #     )
 
-                if verified_query:
-                    name = verified_query.get("name")
-                    if name:
-                        st.caption(f"Verified Query Used: `{name}`")
+                # if verified_query:
+                #     name = verified_query.get("name")
+                #     if name:
+                #         st.caption(f"Verified Query Used: `{name}`")
 
                 with st.expander("Generated SQL", expanded=False):
                     st.code(sql_query, language="sql")
